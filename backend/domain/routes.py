@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends
 from core.access import allow
 from core.db import transaction
 from core.jobs import enqueue
-from domain import briefs, catalog, glossary, match_sheet, submission
+from domain import briefs, catalog, glossary, match_sheet, submission, weights as weight_versions
 from domain.contracts import AliasDraft, SearchBrief, Submission
 
 router = APIRouter(tags=["Exchange equivalency"])
@@ -49,7 +49,11 @@ def request(body: SearchBrief, _user=Depends(allow("operator", "admin"))):
 def detail(reference: str, _user=Depends(allow())):
     with transaction() as conn:
         row = briefs.find(conn, reference)
-        return {"brief": row, "courses": match_sheet.for_review(conn, row["id"])}
+        return {
+            "brief": row,
+            "courses": match_sheet.for_review(conn, row["id"]),
+            "sheet_weight_version": match_sheet.sheet_weight_version(conn, row["id"]),
+        }
 
 
 @router.post("/equivalencies/{reference}/compare", status_code=202)
@@ -57,7 +61,15 @@ def compare(reference: str, _user=Depends(allow("operator", "admin"))):
     with transaction() as conn:
         row = briefs.find(conn, reference, lock=True)
         briefs.require_comparable(conn, row)
-        job = enqueue(conn, "compare_courses", {"reference": reference})
+        # Pin the currently active weight version (and its weights) at queue time;
+        # the worker must not pick up a later switch for this already-queued job.
+        active = weight_versions.active(conn)
+        payload = {"reference": reference}
+        if active is not None:
+            payload["weight_version_id"] = active["id"]
+            payload["weight_version_key"] = active["version_key"]
+            payload["weights"] = weight_versions.snapshot(active)
+        job = enqueue(conn, "compare_courses", payload)
         briefs.link_comparison(conn, row, job["id"])
         return job
 
